@@ -1,181 +1,165 @@
-# whereNxt — AI-Powered India Travel Discovery & Itinerary Planner
+# whereNxt — AI Travel Planner for India
 
-**whereNxt** is a full-stack travel recommendation and itinerary planning web application focused on destinations across India. Given a traveler's origin city, budget (in INR), group size, duration, interests, pace, transport, and stay style, it generates tailored destination recommendations with day-by-day itineraries, detailed cost breakdowns, and verified landmark photography with full Wikimedia Commons attribution.
+**whereNxt** helps travelers discover destinations across India based on their **starting city, budget (in ₹), group size, trip length, and interests**. It generates 3 tailored destination ideas complete with a day-by-day itinerary, realistic INR cost breakdowns, local tips, and real landmark photos.
 
----
-
-## Table of Contents
-
-- [How It Works](#how-it-works)
-  - [End-to-End Request Lifecycle](#end-to-end-request-lifecycle)
-  - [AI Recommendations & Curated Fallback](#ai-recommendations--curated-fallback)
-  - [Relevance-Aware Image Resolution & Proxy](#relevance-aware-image-resolution--proxy)
-  - [Frontend Architecture](#frontend-architecture)
-- [Tech Stack](#tech-stack)
-- [Project Structure](#project-structure)
-- [API Reference](#api-reference)
-- [Configuration](#configuration)
-- [Getting Started](#getting-started)
-  - [Prerequisites](#prerequisites)
-  - [Run Backend & Frontend Locally](#run-backend--frontend-locally)
-  - [Run with Docker / Docker Compose](#run-with-docker--docker-compose)
-- [Running Tests](#running-tests)
+> **No API key? No problem.** If a Google Gemini API key isn't configured (or the AI service is temporarily unreachable), whereNxt automatically switches to a built-in catalog of 23 Indian destinations so the app always works out of the box.
 
 ---
 
-## How It Works
+## The Big Picture
 
-whereNxt pairs a **Spring Boot 3 (Java 17)** backend with a **React 19 + Vite + Tailwind CSS v4** frontend (plus a standalone static HTML/CSS/JS UI bundled inside the Spring Boot JAR for single-container deployments).
-
-### End-to-End Request Lifecycle
+whereNxt has two main parts that talk over a simple REST API (`/api/*`):
 
 ```mermaid
 flowchart LR
-    UI["Frontend UI\n(React/Vite or Static HTML)"] -->|POST /api/recommendations| RC["RecommendationController\n(Bean Validation)"]
-    RC --> RS["RecommendationService"]
-    RS -->|1. Generate destinations| GS["GeminiService"]
-    GS -->|Live API call| Gemini["Google Gemini API"]
-    GS -.->|Missing key / error fallback| Catalog["Curated 23-Destination\nIndia Catalog"]
-    RS -->|2. Fetch landmark photos| WCS["WikimediaCommonsService"]
-    WCS -->|MediaWiki search| Wikimedia["Wikimedia Commons API"]
-    WCS -.->|Fallback| SVG["Curated URLs / Neutral SVG"]
-    RS -->|3. Merge & format INR costs| RC
-    RC -->|RecommendationResponse JSON| UI
-    UI -.->|On image load failure| Proxy["GET /api/images/proxy"]
-    Proxy --> WCS
+    User(["Traveler"]) --> UI
+
+    subgraph Frontend ["Frontend UI"]
+        UI["React + Vite App (:8443)\nor Bundled Static UI (:8080)"]
+    end
+
+    UI -->|"POST /api/recommendations\nGET /api/images/proxy"| API
+
+    subgraph Backend ["Spring Boot Backend (:8080)"]
+        API["REST Controllers"] --> Planner["Recommendation Service"]
+        Planner --> AI["Gemini Service\n(AI + Built-in Catalog)"]
+        Planner --> Photos["Wikimedia Service\n(Photo Search + Proxy)"]
+    end
+
+    AI -->|"Live AI trip ideas"| Gemini[("Google Gemini API")]
+    Photos -->|"Landmark photos & credits"| Wiki[("Wikimedia Commons")]
 ```
 
-1. **User Input & Validation**:
-   - In the 3-step planner (or quick-search bar), the user enters their starting city, optional destination preference, travel dates/season, budget (`₹5,000`–`₹1,00,00,000`, group or per-person), traveler count (`1–50`), trip length (`1–60` days), interests, pace, transport preference, stay style, companion type, and special notes.
-   - `RecommendationController` validates the payload via Jakarta Bean Validation (`RecommendationRequest`). Validation or upstream errors are formatted consistently by `GlobalExceptionHandler` into `ErrorResponse` JSON (with automatic secret/key scrubbing).
-
-2. **AI Recommendation Generation (`GeminiService`)**:
-   - `RecommendationService` delegates to `GeminiService` to produce 3 distinct Indian destination recommendations tailored to all traveler preferences.
-
-3. **Cost Normalization & Itinerary Formatting (`RecommendationService`)**:
-   - Computes per-person estimates (`CostRangeDto` with `low`, `typical`, and `high`) if not returned by the model, formats total cost in Indian Rupees (`en-IN` locale), calculates a 4-segment percentage bar (`[transport, food, stay, activities]`), and normalizes each day-by-day itinerary into `[day, title, detail]` entries.
-
-4. **Photo Enrichment (`WikimediaCommonsService`)**:
-   - Each destination is paired with a unique photograph and attribution metadata (`artist`, `license`, `licenseUrl`, `sourcePageUrl`) while tracking already-used URLs in the batch so no two cards share the same photo.
-
-5. **Interactive Exploration on the Frontend**:
-   - Users can filter results (`All matches`, `Under ₹30k`, `3–5 days`, `Hidden gems`), live-search or trigger an AI quick-search, sort by `Best match` or `Lowest cost`, inspect the 8-part INR cost breakdown table, expand day-by-day plans, view Wikimedia photo credits, and pin up to 3 destinations in the comparison drawer.
+- **Frontend**: A 3-step trip planner, quick search bar, budget/duration filters, cost breakdown tables, and a side-by-side comparison drawer (up to 3 trips).
+- **Backend**: A Spring Boot (Java 17) server that validates your preferences, asks Gemini for destination plans, pairs each place with a verified photo, and formats all costs in Indian Rupees (`₹`).
 
 ---
 
-### AI Recommendations & Curated Fallback
+## How a Trip Search Works
 
-`GeminiService` is designed to stay reliable even when an API key is absent, rate-limited, or temporarily unreachable:
+When you fill out the planner and click **Find my places**, this is what happens behind the scenes:
 
-- **Structured Prompting**: `buildPrompt` instructs the Gemini `generateContent` endpoint (`/v1beta/models/{model}:generateContent`) to return strict JSON containing `place`, `state`, `match` (82–98), `recommendedDuration`, `summary`, `tags`, `activities`, `travelTips`, 8-part INR `costEstimates`, `dayByDayItinerary`, `assumptions`, and `uncertaintyMarkers`.
-- **Resilient Retries vs. Fail-Fast**:
-  - **Transient errors** (`429`, `500`, `502`, `503`, `504`, or network timeouts via `ResourceAccessException`) trigger up to **2 retries** (3 total attempts) using exponential backoff (`1000ms`, `2000ms`) with random jitter (`0–400ms`), honoring `Retry-After` headers when present.
-  - **Permanent client errors** (`400`, `401`, `403`, `404`) fail fast with no retries.
-- **Graceful Curated Fallback**:
-  - If `GEMINI_API_KEY` is unconfigured or live calls fail/return empty results, `generateCuratedFallback` scores a built-in catalog of **23 Indian destinations** (e.g., Goa, Manali, Rishikesh, Jaipur, Alappuzha, Udaipur, Munnar, Hampi, Varanasi, Gokarna, Coorg, Amritsar, Darjeeling, Meghalaya, Agra, Srinagar, Ladakh, Ooty, Pondicherry, Shimla, Jaisalmer, Jabalpur, Pachmarhi).
-  - Scoring weights explicit destination preferences (`+1000`), keyword matches in notes/queries (beaches, mountains, temples, palaces, desert, lakes, food), interest tag overlaps (`+40` per match), and penalizes recommending the user's own starting city (`-500`) unless explicitly requested.
-  - Cost categories are dynamically scaled to the user's stated budget, and the response explicitly sets `fallback: true`, `source: "CURATED_FALLBACK"` (vs. `"GEMINI_LIVE"`), and `fallbackReason` so the UI displays a transparent notice banner.
+```mermaid
+sequenceDiagram
+    actor Traveler
+    participant UI as Frontend UI
+    participant API as RecommendationController
+    participant Service as RecommendationService
+    participant AI as GeminiService
+    participant Wiki as WikimediaCommonsService
 
----
-
-### Relevance-Aware Image Resolution & Proxy
-
-`WikimediaCommonsService` avoids generic or mismatched stock photos via a 6-tier lookup strategy:
-
-1. **Tier 1 — Destination Landmark Search**: Queries Wikimedia Commons (`action=query&generator=search&gsrnamespace=6`) using curated landmark keywords for 40+ Indian destinations (`DESTINATION_LANDMARKS`, e.g., *Hawa Mahal* for Jaipur, *Stone Chariot* for Hampi) and activity keywords with `filetype:bitmap`.
-2. **Tier 2 — Place + State Search**: Searches `<place> <state> landmark filetype:bitmap`.
-3. **Tier 3 — Place Search**: Searches `<place> landmark filetype:bitmap`.
-4. **Relevance Filtering (`isRelevantImage`)**: Rejects `.svg` files, flags, locator maps, coats of arms, emblems, logos, and diagrams. Also prevents iconic cross-city bleed (e.g., Taj Mahal results are excluded for non-Agra destinations; Dhuandhar/Bhedaghat results are excluded for non-Jabalpur/Bhedaghat destinations) and skips URLs already assigned in the current response.
-5. **Tiers 4 & 5 — Curated Verified Fallbacks**: Uses pre-verified Wikimedia Commons URLs with full artist and Creative Commons/Public Domain metadata (`CURATED_FALLBACKS`).
-6. **Tier 6 — Neutral SVG Data URI**: Generates a clean destination-specific SVG artwork placeholder (`generateNeutralPlaceholder`) rather than showing an unrelated image.
-
-**Client-Side Fallback + Server Proxy**:
-- `cleanWikimediaImageUrl` normalizes `thumb.wikimedia.org` URLs to `upload.wikimedia.org` and strips tracking query parameters.
-- If a browser blocks or fails to load an image directly (due to CORS, network rules, or extensions), the `TravelImage` component automatically retries via `/api/images/proxy?url=...` (restricted to `wikimedia.org` / `wikipedia.org` domains with a 7-day public `Cache-Control` header) before falling back to an SVG placeholder.
-
----
-
-### Frontend Architecture
-
-The repository includes two frontend entrypoints that share the same `/api/*` backend contract:
-
-- **React + Vite + Tailwind CSS v4 (`src/App.tsx`, `src/main.tsx`, `src/index.css`)**:
-  - Runs on Vite dev server (default port `8443`) and proxies `/api` requests to `http://localhost:8080` via `vite.config.ts`.
-  - Uses race-condition protection (`activeRequestRef`) to discard stale responses if the user submits multiple searches.
-  - Ships with initial curated destinations (`initialDestinations`) so the page is immediately interactive on first paint.
-- **Bundled Static UI (`src/main/resources/static/index.html`, `app.css`)**:
-  - Served directly by Spring Boot (`WebConfig`) on port `8080`, providing a backend health indicator badge (`/api/health`), trip planner form, cost breakdown tables, and itinerary cards without requiring Node.js in production containers.
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-| --- | --- |
-| **Backend** | Java 17, Spring Boot 3.3.4 (`spring-boot-starter-web`, `spring-boot-starter-validation`), Jackson, `RestTemplate` |
-| **AI Integration** | Google Gemini REST API (`generativelanguage.googleapis.com`) |
-| **Media & Attribution** | Wikimedia Commons MediaWiki API (`commons.wikimedia.org/w/api.php`) |
-| **Frontend (Dev / SPA)** | React 19, TypeScript 5.7, Vite 8, Tailwind CSS v4, `oxfmt` |
-| **Frontend (Bundled)** | Vanilla HTML/CSS/JS served from `classpath:/static/` |
-| **Testing** | JUnit 5, Mockito, AssertJ, Spring Boot Test (`MockMvc`) |
-| **Containerization** | Multi-stage Docker (`maven:3.9.9-eclipse-temurin-17-alpine` -> `eclipse-temurin:17-jre-alpine`), Docker Compose |
-
----
-
-## Project Structure
-
-```text
-.
-├── Dockerfile                          # Multi-stage Maven build + non-root JRE 17 runtime
-├── docker-compose.yml                  # Container service on port 8080 with healthcheck
-├── pom.xml                             # Spring Boot 3.3.4 / Java 17 Maven configuration
-├── package.json                        # React 19 + Vite 8 + Tailwind CSS v4 frontend scripts
-├── vite.config.ts                      # Vite config with /api -> localhost:8080 proxy
-├── index.html                          # Vite HTML entrypoint
-└── src
-    ├── App.tsx                         # Main React SPA (planner, filters, cards, comparison drawer)
-    ├── index.css                       # Global styles and Tailwind CSS v4 import
-    ├── main.tsx                        # React DOM mount
-    ├── main
-    │   ├── java/com/wherenxt
-    │   │   ├── WhereNxtApplication.java
-    │   │   ├── config/                 # GeminiProperties, WikimediaProperties, RestClientConfig, WebConfig
-    │   │   ├── controller/             # HealthController, RecommendationController, ImageController
-    │   │   ├── dto/                    # Request/Response DTOs, Gemini & Wikimedia API models
-    │   │   ├── exception/              # Custom exceptions & GlobalExceptionHandler
-    │   │   └── service/                # RecommendationService, GeminiService, WikimediaCommonsService
-    │   └── resources
-    │       ├── application.properties  # Server, Gemini, Wikimedia, and logging properties
-    │       └── static/                 # Standalone static UI (index.html, app.css, favicon.svg)
-    └── test/java/com/wherenxt
-        ├── controller/                 # HealthControllerTest, ImageControllerTest, RecommendationControllerTest
-        └── service/                    # GeminiServiceTest, RecommendationServiceTest, WikimediaCommonsServiceTest
+    Traveler->>UI: Enter city, budget, days & interests
+    UI->>API: POST /api/recommendations
+    API->>Service: Validate inputs & start planning
+    Service->>AI: Request 3 matching destinations
+    AI-->>Service: Destinations, itineraries & INR costs
+    loop For each destination
+        Service->>Wiki: Find a unique landmark photo
+        Wiki-->>Service: Photo URL + photographer & license
+    end
+    Service-->>UI: Formatted trip cards (GEMINI_LIVE or CURATED_FALLBACK)
+    UI-->>Traveler: Display cards, cost bars & day-by-day plans
 ```
 
 ---
 
-## API Reference
+## Two Smart Safety Nets
 
-### `GET /api/health`
+To keep the experience fast and reliable, the backend includes built-in fallbacks for both **trip ideas** and **photos**.
 
-Checks backend availability and whether a Gemini API key is configured.
+### 1. AI Recommendations with Automatic Fallback
 
-**Example Response (`200 OK`)**:
-```json
-{
-  "status": "UP",
-  "service": "whereNxt-backend",
-  "timestamp": "2026-12-05T04:38:27.000Z",
-  "geminiConfigured": true,
-  "version": "1.0.0"
-}
+```mermaid
+flowchart TD
+    Start["Trip request arrives"] --> HasKey{"Is GEMINI_API_KEY\nconfigured?"}
+    HasKey -- No --> Fallback["Score & pick from 23 curated\nIndian destinations"]
+    HasKey -- Yes --> CallGemini["Call Google Gemini API\n(strict JSON prompt)"]
+    CallGemini --> Ok{"Valid destinations\nreturned?"}
+    Ok -- Yes --> Live["Return Live AI Trips\n(source: GEMINI_LIVE)"]
+    Ok -- "Temporary error\n(429, 5xx, timeout)" --> Retry{"Retries left?\n(max 2)"}
+    Retry -- Yes --> CallGemini
+    Retry -- No --> Fallback
+    Ok -- "Key/client error\n(400-404)" --> Fallback
+    Fallback --> Tagged["Return Curated Trips\n(source: CURATED_FALLBACK)"]
 ```
 
-### `POST /api/recommendations`
+- When using the fallback, destinations are scored using your **requested place/region**, **keywords** (like *beach*, *mountain*, *temple*, *desert*, *backwaters*), **selected interests**, and **budget**, while avoiding recommending the city you are departing from.
+- The response clearly marks `fallback: true` so the UI shows a helpful notice banner.
 
-Generates 3 tailored Indian travel destination recommendations with cost estimates, itineraries, and Wikimedia photography.
+### 2. Relevant, Never-Broken Destination Photos
 
-**Request Body**:
+```mermaid
+flowchart TD
+    ImgReq["Need photo for destination"] --> T1["1. Search Wikimedia by known landmarks\n(e.g. Jaipur -> Hawa Mahal)"]
+    T1 --> Filter{"Is it a real photo,\nrelevant & unused?"}
+    Filter -- Yes --> Found["Use photo + credit & license"]
+    Filter -- No --> T2["2. Try Place + State / Curated list"]
+    T2 --> Found2{"Found valid match?"}
+    Found2 -- Yes --> Found
+    Found2 -- No --> SVG["3. Generate clean SVG artwork\nfor that destination"]
+
+    Found --> Browser["Browser loads image"]
+    Browser -- "Blocked by CORS\nor network" --> Proxy["Retry via /api/images/proxy"]
+    Proxy -- "Still fails" --> SVG
+```
+
+- **No mismatched stock photos**: Vector graphics, flags, maps, and logos are filtered out, and iconic landmarks are locked to their real cities (for example, the Taj Mahal only appears for Agra).
+- **No duplicate photos**: The backend tracks image URLs across all cards in a response so every destination gets its own photo.
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **Java 17** and **Maven 3.9+**
+- **Node.js 22** and **pnpm 10+** *(only needed if you want to run the React dev server)*
+- **Google Gemini API key** *(optional — works in curated mode without one)*
+
+### Option 1: Run Locally
+
+1. **Start the Backend** (runs on `http://localhost:8080`):
+   ```bash
+   # Linux / macOS
+   export GEMINI_API_KEY="your-gemini-api-key"
+   mvn spring-boot:run
+   ```
+   ```powershell
+   # Windows PowerShell
+   $env:GEMINI_API_KEY="your-gemini-api-key"
+   mvn spring-boot:run
+   ```
+   > You can already open `http://localhost:8080` in your browser—Spring Boot serves a built-in static UI directly.
+
+2. **Start the React + Vite Frontend** *(optional, for modern SPA + hot reload on `http://localhost:8443`)*:
+   ```bash
+   pnpm install
+   pnpm dev
+   ```
+   Vite automatically forwards `/api/*` requests to the backend at `http://localhost:8080`.
+
+### Option 2: Run with Docker
+
+```bash
+GEMINI_API_KEY="your-gemini-api-key" docker compose up --build
+```
+
+Then open `http://localhost:8080`. Docker builds the Spring Boot JAR in a multi-stage container and runs it as a non-root user with a `/api/health` check.
+
+---
+
+## API Endpoints
+
+| Method | Endpoint | What It Does |
+| --- | --- | --- |
+| `GET` | `/api/health` | Returns server status (`UP`) and whether `GEMINI_API_KEY` is configured |
+| `POST` | `/api/recommendations` | Generates 3 destination cards with itineraries, INR costs, and photos |
+| `GET` | `/api/images?query=...&limit=5` | Searches Wikimedia Commons images (`limit` 1–10) |
+| `GET` | `/api/images/proxy?url=...` | Proxies Wikimedia/Wikipedia images server-side with caching |
+
+<details>
+<summary>Example <code>POST /api/recommendations</code> request body</summary>
+
 ```json
 {
   "startingCity": "Bengaluru",
@@ -194,106 +178,55 @@ Generates 3 tailored Indian travel destination recommendations with cost estimat
 }
 ```
 
-**Validation Constraints (`RecommendationRequest`)**:
-- `startingCity`: required, non-blank
-- `budget`: required, `5000` to `10000000`
-- `travelers`: required, `1` to `50`
-- `tripLengthDays`: required, `1` to `60`
-- `interests`: required, non-empty list
-- `notes` <= 500 chars, `destinationPreference` <= 200 chars, `travelDates` <= 100 chars
-
-**Response Fields (`RecommendationResponse`)**:
-- Top-level trip summary (`startingCity`, `tripLengthDays`, `travelers`, `totalBudget`, `budgetPerPerson`, `currency`: `"INR"`, `generatedAt`)
-- `source`: `"GEMINI_LIVE"` or `"CURATED_FALLBACK"` (`fallback` boolean and `fallbackReason`)
-- `destinations[]`: `place`, `state`, `match`, `duration`, `cost` (formatted INR), `costNum`, `costs` (4-segment `%` array), `costEstimates` (low/typical/high across 6 categories + `total` + `perPerson`), `itinerary`, `activities`, `travelTips`, `assumptions`, `uncertaintyMarkers`, `image`, `credit`, `license`, `licenseUrl`, `sourceUrl`, and `imageMetadata`.
-
-### `GET /api/images`
-
-Searches Wikimedia Commons for travel photos (`limit` clamped between `1` and `10`, default `5`), falling back to curated images or a neutral SVG placeholder if no match is found.
-
-```text
-GET /api/images?query=Hampi+Stone+Chariot&limit=5
-```
-
-### `GET /api/images/proxy`
-
-Proxies a Wikimedia Commons or Wikipedia image URL server-side with a compliant `User-Agent` header and `Cache-Control: public, max-age=604800`, returning a neutral SVG if retrieval fails. Rejects non-Wikimedia/Wikipedia URLs with `400 Bad Request`.
-
-```text
-GET /api/images/proxy?url=https://upload.wikimedia.org/...
-```
+</details>
 
 ---
 
 ## Configuration
 
-Backend settings live in [`src/main/resources/application.properties`](src/main/resources/application.properties):
+Settings live in [`src/main/resources/application.properties`](src/main/resources/application.properties):
 
-| Property | Environment Variable | Default | Description |
+| Setting | Env Variable | Default | Purpose |
 | --- | --- | --- | --- |
-| `server.port` | `SERVER_PORT` | `8080` | Spring Boot HTTP port |
-| `gemini.api.key` | `GEMINI_API_KEY` | `XXXXX` | Google Gemini API key (uses curated fallback if unset/invalid) |
-| `gemini.api.base-url` | — | `https://generativelanguage.googleapis.com` | Gemini API base URL |
-| `gemini.api.model` | — | `gemini-3.5-flash` | Gemini model identifier |
-| `gemini.api.timeout-seconds` | — | `30` | HTTP timeout for Gemini requests |
-| `wikimedia.api.base-url` | — | `https://commons.wikimedia.org/w/api.php` | MediaWiki API endpoint |
-| `wikimedia.api.user-agent` | — | `whereNxt-TravelApp/1.0 (...)` | Required Wikimedia API User-Agent |
-| `wikimedia.api.timeout-seconds` | — | `10` | HTTP timeout for Wikimedia requests |
-| `wikimedia.api.default-thumbnail-width` | — | `800` | Thumbnail width requested from Wikimedia |
+| `server.port` | `SERVER_PORT` | `8080` | Backend HTTP port |
+| `gemini.api.key` | `GEMINI_API_KEY` | `XXXXX` | Google Gemini API key |
+| `gemini.api.model` | — | `gemini-3.5-flash` | Gemini model used for generation |
+| `gemini.api.timeout-seconds` | — | `30` | Request timeout for Gemini |
+| `wikimedia.api.timeout-seconds` | — | `10` | Request timeout for Wikimedia |
+| `wikimedia.api.default-thumbnail-width` | — | `800` | Default image thumbnail width (px) |
 
 ---
 
-## Getting Started
+## Project Layout
 
-### Prerequisites
-
-- **Java 17** and **Maven 3.9+** (for backend build/run)
-- **Node.js 22** and **pnpm 10+** (optional, for the React/Vite development server; versions specified in `.mise.toml`)
-- **Google Gemini API Key** (optional — the app works without one using its curated fallback catalog)
-
-### Run Backend & Frontend Locally
-
-1. **Start the Spring Boot backend** (port `8080`):
-   ```bash
-   export GEMINI_API_KEY="your-gemini-api-key"
-   mvn spring-boot:run
-   ```
-   *(On Windows PowerShell: `$env:GEMINI_API_KEY="your-gemini-api-key"; mvn spring-boot:run`)*
-
-   Once running, the bundled static UI is immediately available at `http://localhost:8080`, and the REST API is live under `http://localhost:8080/api`.
-
-2. **Start the React + Vite frontend** (optional, for Vite HMR development on port `8443`):
-   ```bash
-   pnpm install
-   pnpm dev
-   ```
-   Open `http://localhost:8443`. All `/api/*` calls are automatically proxied to `http://localhost:8080`.
-
-   Other frontend scripts in `package.json`:
-   - `pnpm build` — Build production React bundle into `dist/`
-   - `pnpm preview` — Preview production React build
-   - `pnpm format` — Format code with `oxfmt`
-
-### Run with Docker / Docker Compose
-
-Build and start the containerized Spring Boot application using `docker-compose.yml`:
-
-```bash
-GEMINI_API_KEY="your-gemini-api-key" docker compose up --build
+```text
+├── src/
+│   ├── App.tsx                        # React 19 UI (3-step planner, filters, cards, compare drawer)
+│   ├── main/java/com/wherenxt/
+│   │   ├── controller/                # /api/health, /api/recommendations, /api/images
+│   │   ├── service/                   # RecommendationService, GeminiService, WikimediaCommonsService
+│   │   ├── dto/                       # Request/response models for app, Gemini, and Wikimedia
+│   │   ├── config/                    # Properties, CORS, static resources, RestTemplate
+│   │   └── exception/                 # GlobalExceptionHandler & sanitized error responses
+│   ├── main/resources/static/         # Standalone HTML/CSS/JS UI served on port 8080
+│   └── test/java/com/wherenxt/        # Controller and service unit tests
+├── Dockerfile & docker-compose.yml    # Container build and runtime setup
+├── pom.xml                            # Java 17 / Spring Boot 3.3.4 dependencies
+└── package.json & vite.config.ts      # React / Vite / Tailwind CSS v4 frontend setup
 ```
-
-The multi-stage `Dockerfile` compiles the Maven artifact (`target/app.jar`) and runs it on `eclipse-temurin:17-jre-alpine` as an unprivileged `appuser` with container-aware JVM memory flags (`-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0`) and a `/api/health` healthcheck. Access the app at `http://localhost:8080`.
 
 ---
 
 ## Running Tests
 
-Run the backend unit and controller test suite with Maven:
+Run the backend unit and controller tests (`HealthControllerTest`, `RecommendationControllerTest`, `ImageControllerTest`, `GeminiServiceTest`, `RecommendationServiceTest`, `WikimediaCommonsServiceTest`):
 
 ```bash
 mvn test
 ```
 
-The test suite under `src/test/java/com/wherenxt/` covers:
-- `HealthControllerTest`, `RecommendationControllerTest`, `ImageControllerTest`
-- `GeminiServiceTest`, `RecommendationServiceTest`, `WikimediaCommonsServiceTest`
+Format frontend files with `oxfmt`:
+
+```bash
+pnpm format
+```
